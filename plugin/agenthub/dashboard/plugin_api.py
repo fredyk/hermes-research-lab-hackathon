@@ -5,10 +5,15 @@ import yaml
 import subprocess
 import os
 import json
+import re
 
 router = APIRouter()
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
+
+# A schedule is either an "every N{h,d,m}" expression or a 5-field cron line.
+_EVERY_RE = re.compile(r"^every \d+[hdm]$")
+_CRON_RE = re.compile(r"^[\d*/,\- ]+$")
 
 # ── Known Hermes toolsets ────────────────────────────────────────────────
 KNOWN_TOOLSETS: list[dict] = [
@@ -484,10 +489,21 @@ def create_agent(req: CreateAgentRequest):
     # 5. Resolve schedule
     schedule = req.schedule
     if not schedule:
-        freq = req.config.get("frequency", "")
-        schedule_map = {"Diario": "every 24h", "Cada 12 horas": "every 12h",
-                        "Cada 6 horas": "every 6h", "Semanal": "every 7d"}
-        schedule = schedule_map.get(freq, "every 24h")
+        freq = (req.config.get("frequency", "") or "").strip()
+        schedule_map = {
+            # English labels emitted by the shipped templates
+            "daily": "every 24h", "weekly": "every 7d", "hourly": "every 1h",
+            "every 6h": "every 6h", "every 12h": "every 12h", "every 24h": "every 24h",
+            # Spanish labels (legacy)
+            "Diario": "every 24h", "Cada 12 horas": "every 12h",
+            "Cada 6 horas": "every 6h", "Semanal": "every 7d",
+        }
+        if freq in schedule_map:
+            schedule = schedule_map[freq]
+        elif _EVERY_RE.match(freq) or _CRON_RE.match(freq):
+            schedule = freq  # already a valid cron / "every N" expression
+        else:
+            schedule = "every 24h"
 
     agent_name = req.name or tpl["name"]
     deliver = req.deliver or "local"
@@ -517,7 +533,7 @@ def create_agent(req: CreateAgentRequest):
         "template_id": req.template_id,
         "agent_name": agent_name,
         "profile": profile_name,
-        "skills": all_skills,
+        "skills": req.skills,
         "enabled_toolsets": req.enabled_toolsets,
         "model_override": {"provider": req.model_provider, "model": req.model_name}
         if req.model_provider or req.model_name else None,
@@ -538,16 +554,42 @@ def create_agent(req: CreateAgentRequest):
 
 @router.get("/jobs")
 def list_jobs():
-    try:
-        result = subprocess.run(
-            ["hermes", "cron", "list"],
-            capture_output=True, text=True, timeout=30,
+    """List cron jobs across every agent profile.
+
+    `create_agent` schedules each job inside its OWN profile
+    (`hermes -p agent-<name> cron create ...`), so a plain `hermes cron list`
+    (default profile) never sees them. We aggregate every `profiles/agent-*`.
+    """
+    hermes_home = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
+    profiles_dir = hermes_home / "profiles"
+    agent_profiles = []
+    if profiles_dir.is_dir():
+        agent_profiles = sorted(
+            p.name for p in profiles_dir.iterdir()
+            if p.is_dir() and p.name.startswith("agent-")
         )
+
+    chunks: list[str] = []
+    errors: list[str] = []
+    # Always include the default profile too.
+    targets = [None] + agent_profiles
+    for prof in targets:
+        cmd = ["hermes"] + (["-p", prof] if prof else []) + ["cron", "list"]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except Exception as e:  # noqa: BLE001 - surface per-profile failure, keep going
+            errors.append(f"{prof or 'default'}: {e}")
+            continue
         if result.returncode != 0:
-            return {"raw": "", "error": result.stderr.strip()}
-        return {"raw": result.stdout}
-    except Exception as e:
-        return {"raw": "", "error": str(e)}
+            errors.append(f"{prof or 'default'}: {result.stderr.strip()}")
+            continue
+        out = result.stdout.strip()
+        if out:
+            header = prof or "default"
+            chunks.append(f"# {header}\n{out}")
+
+    return {"raw": "\n\n".join(chunks), "profiles": targets and [t or "default" for t in targets],
+            "error": "; ".join(errors) if errors else None}
 
 
 @router.get("/health")
